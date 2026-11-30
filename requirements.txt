@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+asyncpg
+alembic
+celery[redis]
+redis
+pydantic
+pydantic-settings
+httpx
+requests
+pytest
+pytest-asyncio
