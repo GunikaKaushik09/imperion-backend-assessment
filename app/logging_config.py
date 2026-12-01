@@ -55,7 +55,8 @@ class JsonFormatter(logging.Formatter):
         for key, value in fields.items():
             if key.lower() in _REDACT_KEYS:
                 continue
-            doc.setdefault(key, value)
+            if doc.get(key) is None:
+                doc[key] = value
         if not hasattr(record, "event"):
             doc["message"] = record.getMessage()
         if record.exc_info and record.exc_info[0] is not None:
@@ -76,6 +77,7 @@ def setup_logging(level: str = "INFO") -> None:
     handler._imperion_json = True  # type: ignore[attr-defined]
     root.handlers = [handler]
     root.setLevel(level)
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # default INFO logs full URLs per request
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "celery", "celery.app.trace"):
         lg = logging.getLogger(name)
         lg.handlers = []

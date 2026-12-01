@@ -1,15 +1,104 @@
-import logging
-from typing import Any
-from uuid import UUID
+"""Legacy lead processor — audited and refactored (see ARCHITECTURE.md §9).
 
-import requests
+The original module parsed a webhook, looked up the tenant, upserted the lead and then
+synchronously POSTed to the CRM with `requests`. Responsibilities now live here / elsewhere:
+
+  parse + validate payload ........ parse_lead_payload()        (here, strict Pydantic)
+  persist lead (idempotent) ....... ingest_lead()               (here, INSERT .. ON CONFLICT)
+  build CRM body .................. build_crm_payload()         (here, explicit notes load)
+  forward to CRM .................. app/services/outbox.py      (durable outbox + retries)
+  public entry point (compat) ..... process_legacy_lead_forward() (thin shim, same signature)
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
-from app.models import Lead, Tenant
+from app.db import set_tenant
+from app.logging_config import log_event
+from app.models import Lead
+from app.schemas import LeadPayload
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    lead_id: UUID
+    created: bool
+
+
+def parse_lead_payload(raw: dict[str, Any], idempotency_key: str | None = None) -> LeadPayload:
+    """Raises ValueError (never a 500) on invalid input. external_lead_id falls back to the
+    X-Idempotency-Key header when the body does not carry one."""
+    try:
+        payload = LeadPayload.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())) from exc
+    if not payload.external_lead_id:
+        if not idempotency_key or not idempotency_key.strip():
+            raise ValueError("external_lead_id or X-Idempotency-Key is required")
+        payload = payload.model_copy(update={"external_lead_id": idempotency_key.strip()[:255]})
+    return payload
+
+
+async def ingest_lead(
+    session: AsyncSession,
+    tenant_id: UUID,
+    payload: LeadPayload,
+    raw: dict[str, Any],
+    *,
+    correlation_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> IngestResult:
+    """Race-free idempotent insert. The DB's UNIQUE(tenant_id, external_lead_id) arbitrates:
+    exactly one concurrent caller gets `created=True`; everyone else gets the existing id.
+    Existing rows are NEVER overwritten by a duplicate delivery."""
+    stmt = (
+        pg_insert(Lead)
+        .values(
+            id=uuid4(), tenant_id=tenant_id, external_lead_id=payload.external_lead_id,
+            idempotency_key=idempotency_key, name=payload.name, company=payload.company,
+            email=payload.email, message=payload.message, source=payload.source,
+            raw_payload=raw, status="INGESTED", correlation_id=correlation_id,
+        )
+        .on_conflict_do_nothing(constraint="uq_leads_tenant_external")
+        .returning(Lead.id)
+    )
+    new_id = (await session.execute(stmt)).scalar_one_or_none()
+    if new_id is not None:
+        return IngestResult(new_id, True)
+    existing = (
+        await session.execute(
+            select(Lead.id).where(
+                Lead.tenant_id == tenant_id, Lead.external_lead_id == payload.external_lead_id
+            )
+        )
+    ).scalar_one()
+    return IngestResult(existing, False)
+
+
+def build_crm_payload(lead: Lead, notes: list[str], qualification: dict[str, Any]) -> dict[str, Any]:
+    """Body sent to the CRM. `notes` is loaded by an explicit query by the caller — touching
+    `lead.notes` here would be an implicit async lazy-load (MissingGreenlet)."""
+    return {
+        "lead_id": str(lead.id),
+        "external_lead_id": lead.external_lead_id,
+        "tenant_id": str(lead.tenant_id),
+        "name": lead.name,
+        "company": lead.company,
+        "email": lead.email,
+        "message": lead.message,
+        "notes": notes,
+        "qualification": qualification,
+    }
 
 
 async def process_legacy_lead_forward(
@@ -18,83 +107,22 @@ async def process_legacy_lead_forward(
     raw_payload: dict[str, Any],
     correlation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Parse an inbound webhook payload, persist the lead, and forward to the CRM."""
-    external_lead_id = str(raw_payload.get("external_lead_id", "")).strip()
-    email = str(raw_payload.get("email", "")).strip()
-    if not external_lead_id or not email:
-        raise ValueError("Payload must include external_lead_id and email")
+    """Backwards-compatible entry point (same signature as the original).
 
-    tenant_result = await session.execute(
-        select(Tenant).where(Tenant.id == tenant_id)
-    )
-    tenant = tenant_result.scalar_one_or_none()
-    if tenant is None:
-        raise ValueError(f"Unknown tenant: {tenant_id}")
-
-    target_crm_url = tenant.crm_webhook_url or settings.MOCK_CRM_URL
-
-    existing_result = await session.execute(
-        select(Lead).where(Lead.external_lead_id == external_lead_id)
-    )
-    lead = existing_result.scalar_one_or_none()
-
-    if lead is None:
-        lead = Lead(
-            tenant_id=tenant_id,
-            external_lead_id=external_lead_id,
-            name=str(raw_payload.get("name", "")).strip(),
-            company=str(raw_payload.get("company", "")).strip(),
-            email=email,
-            message=str(raw_payload.get("message", "")).strip(),
-            status="INGESTED",
-        )
-        session.add(lead)
-    else:
-        lead.name = str(raw_payload.get("name", lead.name)).strip()
-        lead.company = str(raw_payload.get("company", lead.company)).strip()
-        lead.email = email
-        lead.message = str(raw_payload.get("message", lead.message)).strip()
-
-    await session.flush()
-    lead_id_str = str(lead.id)
-    await session.commit()
-
-    note_entries = [note.content for note in lead.notes]
-    outbound_payload = {
-        "lead_id": lead_id_str,
-        "external_lead_id": external_lead_id,
-        "tenant_id": str(tenant_id),
-        "name": raw_payload.get("name", ""),
-        "company": raw_payload.get("company", ""),
-        "email": email,
-        "message": raw_payload.get("message", ""),
-        "notes": note_entries,
-    }
-
-    headers = {"Content-Type": "application/json"}
-    if correlation_id:
-        headers["X-Correlation-ID"] = correlation_id
-
-    crm_response: dict[str, Any] | None = None
-    try:
-        response = requests.post(
-            target_crm_url,
-            json=outbound_payload,
-            headers=headers,
-            timeout=5,
-        )
-        response.raise_for_status()
-        crm_response = response.json()
-    except Exception as exc:
-        logger.warning(
-            "CRM forward request failed for external_lead_id=%s: %s",
-            external_lead_id,
-            exc,
-        )
-
+    Behavioural changes (all intentional, see audit): validates strictly (ValueError on bad
+    input), is tenant-scoped + idempotent, and DOES NOT call the CRM inline — `forwarded` is
+    False and `queued` tells the caller whether a qualification job must be enqueued
+    (only for the one caller that created the row). The caller owns the transaction.
+    """
+    payload = parse_lead_payload(raw_payload)
+    await set_tenant(session, tenant_id)
+    result = await ingest_lead(session, tenant_id, payload, raw_payload, correlation_id=correlation_id)
+    log_event(logger, "lead.ingested" if result.created else "lead.duplicate", lead_id=str(result.lead_id))
     return {
-        "lead_id": lead_id_str,
-        "external_lead_id": external_lead_id,
-        "forwarded": True,
-        "crm_response": crm_response,
+        "lead_id": str(result.lead_id),
+        "external_lead_id": payload.external_lead_id,
+        "created": result.created,
+        "queued": result.created,
+        "forwarded": False,
+        "crm_response": None,
     }
