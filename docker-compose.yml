@@ -1,3 +1,20 @@
+x-app: &app
+  build:
+    context: .
+  env_file:
+    - .env
+  volumes:
+    - .:/app
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    mock_services:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
 services:
   postgres:
     image: postgres:15-alpine
@@ -36,23 +53,35 @@ services:
       timeout: 5s
       retries: 10
 
-  api:
+  # One-shot: applies Alembic migrations as the schema owner, then exits.
+  migrate:
     build:
       context: .
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     env_file:
       - .env
-    ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
+    command: alembic upgrade head
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
-      mock_services:
-        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+
+  worker:
+    <<: *app
+    command: celery -A app.celery_app worker --loglevel=INFO --concurrency=4
+    environment:
+      DB_NULL_POOL: "true"
+
+  beat:
+    <<: *app
+    command: celery -A app.celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+    environment:
+      DB_NULL_POOL: "true"
 
 volumes:
   postgres_data:
