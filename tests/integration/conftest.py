@@ -3,6 +3,7 @@ import asyncio
 import json
 import time
 import uuid
+from sqlalchemy.exc import DBAPIError
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -78,9 +79,19 @@ async def make_tenant(admin):
         return t
 
     yield _make
-    async with admin.begin() as c:
-        for tid in created:
-            await c.execute(text("DELETE FROM tenants WHERE id = :i"), {"i": tid})
+    for tid in created:
+        last = None
+        for attempt in range(8):  # a worker may still be writing this tenant's rows -> deadlock victim; retry
+            try:
+                async with admin.begin() as c:
+                    await c.execute(text("DELETE FROM tenants WHERE id = :i"), {"i": tid})
+                last = None
+                break
+            except DBAPIError as exc:
+                last = exc
+                await asyncio.sleep(0.5 * (attempt + 1))
+        if last is not None:
+            raise last
 
 
 def lead_body(external_id: str | None = None, message: str = "Interested in pricing", **extra) -> dict:
