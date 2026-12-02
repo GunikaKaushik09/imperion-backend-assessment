@@ -15,7 +15,8 @@ from app.config import settings
 def make_engine(url: str, *, null_pool: bool = False, **kw: Any):
     if null_pool:
         return create_async_engine(url, poolclass=NullPool)
-    return create_async_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=20, **kw)
+    opts = {"pool_pre_ping": True, "pool_size": 10, "max_overflow": 20, **kw}
+    return create_async_engine(url, **opts)
 
 
 engine = make_engine(settings.DATABASE_URL, null_pool=settings.DB_NULL_POOL)
